@@ -45,7 +45,13 @@ python transcribe.py /path/to/audio.mp3 --progress always
 実行中は次のように、処理対象の音声時間、経過時間、予測残り時間が表示されます。
 
 ```text
-[############----------------]  42.0% audio 02:06/05:00 elapsed 00:28 ETA 00:39
+[█████████████████▋                        ]  42.0% audio 02:06/05:00 elapsed 00:28 ETA 00:39
+```
+
+バーは白色で表示され、0.1秒ごとに補間更新されます。さらに細かくしたい場合:
+
+```bash
+python transcribe.py /path/to/audio.mp3 --progress always --progress-interval 0.05
 ```
 
 文字起こし本文だけをターミナルへ出す:
@@ -79,6 +85,7 @@ python transcribe.py /path/to/media_dir --recursive --output transcripts
 - `--minutes 5`: 指定分だけ処理。
 - `--start-minutes 2`: 指定分から開始。
 - `--progress auto|always|never`: 進捗バーと予測残り時間を表示。既定は `auto`。
+- `--progress-interval 0.1`: 進捗バーの更新間隔を秒で指定。
 - `--format txt|srt|vtt|json|all`: 出力形式。
 - `--timestamps`: `txt` に時刻を含める。
 - `--stdout`: 文字起こし本文だけを標準出力へ表示。

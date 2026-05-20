@@ -6,11 +6,17 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import threading
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Iterable, Sequence, TextIO
 
+
+ANSI_CLEAR_LINE = "\033[K"
+ANSI_RESET = "\033[0m"
+ANSI_WHITE = "\033[97m"
+PARTIAL_BLOCKS = ("", "▏", "▎", "▍", "▌", "▋", "▊", "▉")
 
 MEDIA_EXTENSIONS = {
     ".aac",
@@ -59,30 +65,63 @@ class ProgressReporter:
     start_seconds: float
     enabled: bool
     stream: TextIO = sys.stderr
-    width: int = 28
+    width: int = 42
+    refresh_interval: float = 0.1
+    max_prediction_ahead_seconds: float = 12.0
+    animation_smoothing_seconds: float = 0.6
 
     def __post_init__(self) -> None:
         self.started_at = time.monotonic()
-        self.last_line_length = 0
+        self.lock = threading.Lock()
+        self.stop_event = threading.Event()
+        self.actual_processed_seconds = 0.0
+        self.displayed_processed_seconds = 0.0
+        self.last_actual_at = self.started_at
+        self.processing_rate: float | None = None
+        self.thread: threading.Thread | None = None
+
+        if self.enabled:
+            self.thread = threading.Thread(target=self.run, daemon=True)
+            self.thread.start()
+
+    def run(self) -> None:
+        while not self.stop_event.wait(self.refresh_interval):
+            self.render()
 
     def update(self, current_audio_end: float) -> None:
         if not self.enabled:
             return
 
         processed_seconds = self.processed_seconds(current_audio_end)
-        elapsed_seconds = time.monotonic() - self.started_at
-        line = self.render_line(processed_seconds, elapsed_seconds)
-        padding = max(0, self.last_line_length - len(line))
-        self.stream.write("\r" + line + (" " * padding))
-        self.stream.flush()
-        self.last_line_length = len(line)
+        now = time.monotonic()
+
+        with self.lock:
+            delta_audio = processed_seconds - self.actual_processed_seconds
+            delta_wall = now - self.last_actual_at
+            if delta_audio > 0 and delta_wall > 0:
+                instant_rate = delta_audio / delta_wall
+                if self.processing_rate is None:
+                    self.processing_rate = instant_rate
+                else:
+                    self.processing_rate = (self.processing_rate * 0.7) + (instant_rate * 0.3)
+
+            self.actual_processed_seconds = max(self.actual_processed_seconds, processed_seconds)
+            self.last_actual_at = now
 
     def finish(self) -> None:
         if not self.enabled:
             return
 
-        if self.total_seconds is not None:
-            self.update(self.start_seconds + self.total_seconds)
+        self.stop_event.set()
+        if self.thread is not None:
+            self.thread.join()
+
+        with self.lock:
+            if self.total_seconds is not None:
+                self.actual_processed_seconds = self.total_seconds
+                self.displayed_processed_seconds = self.total_seconds
+
+        self.render()
         self.stream.write("\n")
         self.stream.flush()
 
@@ -96,6 +135,44 @@ class ProgressReporter:
             return max(0.0, processed)
         return min(max(0.0, processed), self.total_seconds)
 
+    def render(self) -> None:
+        with self.lock:
+            processed_seconds = self.estimated_display_seconds()
+            self.displayed_processed_seconds = processed_seconds
+
+        elapsed_seconds = time.monotonic() - self.started_at
+        line = self.render_line(processed_seconds, elapsed_seconds)
+        self.stream.write("\r" + line + ANSI_CLEAR_LINE)
+        self.stream.flush()
+
+    def estimated_display_seconds(self) -> float:
+        estimated = self.actual_processed_seconds
+        if self.total_seconds is not None and self.processing_rate is not None:
+            since_actual_update = time.monotonic() - self.last_actual_at
+            prediction = min(
+                self.processing_rate * since_actual_update,
+                self.max_prediction_ahead_seconds,
+            )
+            estimated = self.actual_processed_seconds + prediction
+
+        if self.total_seconds is not None and self.total_seconds > 0:
+            estimated = min(estimated, self.total_seconds * 0.995)
+
+        return self.smooth_display_seconds(estimated)
+
+    def smooth_display_seconds(self, target_seconds: float) -> float:
+        target_seconds = max(self.displayed_processed_seconds, target_seconds)
+        remaining_seconds = target_seconds - self.displayed_processed_seconds
+        if remaining_seconds <= 0:
+            return self.displayed_processed_seconds
+
+        smoothing_fraction = min(
+            1.0,
+            self.refresh_interval / self.animation_smoothing_seconds,
+        )
+        next_step = remaining_seconds * smoothing_fraction
+        return self.displayed_processed_seconds + max(next_step, min(remaining_seconds, 0.05))
+
     def render_line(self, processed_seconds: float, elapsed_seconds: float) -> str:
         if self.total_seconds is None or self.total_seconds <= 0:
             return (
@@ -104,8 +181,7 @@ class ProgressReporter:
             )
 
         ratio = min(processed_seconds / self.total_seconds, 1.0)
-        done = int(round(self.width * ratio))
-        bar = "#" * done + "-" * (self.width - done)
+        bar = render_white_bar(ratio, self.width)
         percent = ratio * 100
         eta_seconds = estimate_eta(elapsed_seconds, ratio)
         return (
@@ -169,6 +245,12 @@ def parse_args() -> argparse.Namespace:
         help="進捗バーと予測残り時間の表示。既定は auto。",
     )
     parser.add_argument(
+        "--progress-interval",
+        type=float,
+        default=0.1,
+        help="進捗バーの更新間隔を秒で指定します。既定は 0.1。",
+    )
+    parser.add_argument(
         "--model",
         default="small",
         help="faster-whisper のモデル名、またはローカルモデルディレクトリ。既定は small。",
@@ -218,6 +300,8 @@ def validate_args(args: argparse.Namespace) -> None:
         raise SystemExit("--minutes は 0 より大きい値を指定してください。")
     if args.start_minutes < 0:
         raise SystemExit("--start-minutes は 0 以上の値を指定してください。")
+    if args.progress_interval <= 0:
+        raise SystemExit("--progress-interval は 0 より大きい値を指定してください。")
     if not args.path.exists():
         raise SystemExit(f"入力パスが見つかりません: {args.path}")
 
@@ -281,6 +365,23 @@ def estimate_eta(elapsed_seconds: float, ratio: float) -> float | None:
     return max(0.0, (elapsed_seconds / ratio) - elapsed_seconds)
 
 
+def render_white_bar(ratio: float, width: int) -> str:
+    clamped_ratio = min(max(ratio, 0.0), 1.0)
+    total_units = int(round(clamped_ratio * width * 8))
+    full_blocks, partial_units = divmod(total_units, 8)
+
+    if full_blocks >= width:
+        filled = "█" * width
+        empty = ""
+    else:
+        partial_block = PARTIAL_BLOCKS[partial_units]
+        filled = ("█" * full_blocks) + partial_block
+        empty_width = width - full_blocks - (1 if partial_block else 0)
+        empty = " " * max(0, empty_width)
+
+    return f"{ANSI_WHITE}{filled}{ANSI_RESET}{empty}"
+
+
 def format_duration(seconds: float | None) -> str:
     if seconds is None:
         return "--:--"
@@ -329,6 +430,7 @@ def transcribe_file(model, path: Path, args: argparse.Namespace) -> TranscriptRe
         total_seconds=total_seconds,
         start_seconds=args.start_minutes * 60,
         enabled=progress_enabled(args.progress),
+        refresh_interval=args.progress_interval,
     )
     progress.update(args.start_minutes * 60)
 
